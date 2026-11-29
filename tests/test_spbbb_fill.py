@@ -450,7 +450,7 @@ class WriterTest(unittest.TestCase):
         return plan([P.parse_personal_sheet("Ann", grid, 50)], its, pause)
 
     def _run(self, backend, ops):
-        ready, skipped, warnings = T.precheck(backend, ops)
+        ready, skipped, warnings, self.held = T.precheck(backend, ops)
         written, failed = T.write_ops(backend, ready, self.journal)
         return ready, skipped, warnings, written, failed
 
@@ -490,27 +490,89 @@ class WriterTest(unittest.TestCase):
             _r, skipped, *_ = self._run(FakeBackend(current), ops)
             self.assertIn(expected, skipped[0][1])
 
-    def test_links_and_strict_dropdowns(self):
+    STRICT_LANG = {"strict": True, "condition": {
+        "type": "ONE_OF_RANGE", "values": [{"userEnteredValue": "=Lists!$C$2:$C"}]}}
+
+    def _strict(self, rows, col=5):
+        return {("Ann", r, col): {"dataValidation": self.STRICT_LANG} for r in rows}
+
+    def test_link_in_info_cell_holds_only_that_field(self):
+        grid = [H, row("a1", lang="English")]
+        its = integrations(ww_rows=[ww("01.11.2026", "a1", "Ann", lang="Spanish", plat="YouTube")])
+        ops = self._plan(grid, its).ops
+        backend = FakeBackend([list(r) for r in grid], {("Ann", 2, 5): {"hyperlink": "https://x"}})
+        _r, skipped, _w, written, _f = self._run(backend, ops)
+        self.assertEqual((skipped, len(written)), ([], 1))
+        self.assertEqual([(c, w) for _o, c, _v, w in self.held], [("Language", "cell contains a link")])
+        self.assertEqual(backend.grid[1][5:8], ["English", "YouTube", "AM"])
+
+    def test_multi_value_in_strict_dropdown_is_held_despite_commas_in_column(self):
+        # Commas elsewhere in the column do not prove that the dropdown allows multiple values.
+        grid = [H, row("a1", lang="English"), row("z", lang="English, Spanish")]
+        its = integrations(ww_rows=[ww("01.11.2026", "a1", "Ann", lang="Spanish", plat="YouTube")])
+        ops = self._plan(grid, its).ops
+        lists = {"Lists!$C$2:$C": [["English"], ["Spanish"]]}
+        backend = FakeBackend([list(r) for r in grid], self._strict([2]), lists)
+        _r, skipped, _w, written, failed = self._run(backend, ops)
+        self.assertEqual((skipped, len(written), failed), ([], 1, []))
+        self.assertEqual(len(self.held), 1)
+        _op, col, value, why = self.held[0]
+        self.assertEqual((col, value), ("Language", "English, Spanish"))
+        self.assertIn("multi-select", why)
+        self.assertEqual(sorted(d["range"] for d in backend.writes[0]), ["'Ann'!G2", "'Ann'!H2"])
+        self.assertEqual(backend.grid[1][5:8], ["English", "YouTube", "AM"])
+        with open(self.journal, encoding="utf-8") as f:
+            self.assertEqual(sorted(json.loads(f.readline())["cells"]), ["Content", "Platform"])
+
+    def test_single_allowed_value_in_strict_dropdown_is_written(self):
+        grid = [H, row("a1")]
+        ops = self._plan(grid, integrations(ww_rows=[ww("01.11.2026", "new1", "Ann", lang="Spanish")])).ops
+        lists = {"Lists!$C$2:$C": [["English"], ["Spanish"]]}
+        backend = FakeBackend([list(r) for r in grid], self._strict([3]), lists)
+        _r, skipped, _w, written, _f = self._run(backend, ops)
+        self.assertEqual((skipped, self.held, len(written)), ([], [], 1))
+        self.assertEqual(backend.grid[2][5], "Spanish")
+
+    def test_rejected_value_does_not_block_new_row_and_is_planned_again(self):
+        grid = [H, row("a1")]
+        its = integrations(ww_rows=[ww("01.11.2026", "new1", "Ann", lang="Spanish", plat="YouTube")])
+        ops = self._plan(grid, its).ops
+        lists = {"Lists!$C$2:$C": [["English"]]}
+        backend = FakeBackend([list(r) for r in grid], self._strict([3]), lists)
+        _r, skipped, _w, written, _f = self._run(backend, ops)
+        self.assertEqual((skipped, len(written)), ([], 1))
+        self.assertEqual([(c, v) for _o, c, v, _w in self.held], [("Language", "Spanish")])
+        self.assertIn("rejects", self.held[0][3])
+        self.assertEqual(backend.grid[2][:8], ["new1", "", "", "", "", "", "YouTube", "AM"])
+        written_cols = {d["range"].split("!")[1][0] for d in backend.writes[0]}
+        self.assertTrue(written_cols.isdisjoint({P.COLUMN_LETTER[c] for c in P.PAYMENT_COLUMNS}))
+        # Next run: the blogger exists, the held value is proposed again and held again.
+        again = self._plan([list(r) for r in backend.grid], its).ops
+        self.assertEqual([(o.kind, o.row, o.cells) for o in again], [("update", 3, {"Language": ("", "Spanish")})])
+        _r, skipped, _w, written, _f = self._run(backend, again)
+        self.assertEqual((skipped, written, len(self.held)), ([], [], 1))
+        # Once Lists allows the value, it is written.
+        backend.ranges = {"Lists!$C$2:$C": [["English"], ["Spanish"]]}
+        _r, _s, _w, written, _f = self._run(backend, again)
+        self.assertEqual((len(written), self.held, backend.grid[2][5]), (1, [], "Spanish"))
+
+    def test_problem_in_channel_or_comment_still_blocks_the_row(self):
+        grid = [H, row("a1")]
+        ops = self._plan(grid, integrations(ww_rows=[ww("01.11.2026", "new1", "Ann")])).ops
+        strict_channel = {("Ann", 3, 0): {"dataValidation": dict(self.STRICT_LANG)}}
+        backend = FakeBackend([list(r) for r in grid], strict_channel, {"Lists!$C$2:$C": [["x"]]})
+        _r, skipped, _w, written, _f = self._run(backend, ops)
+        self.assertEqual((written, backend.writes, self.held), ([], [], []))
+        self.assertIn("Channel", skipped[0][1])
+
+    def test_value_outside_non_strict_dropdown_is_a_warning(self):
         grid = [H, row("a1", lang="English")]
         ops = self._plan(grid, integrations(ww_rows=[ww("01.11.2026", "a1", "Ann", lang="Spanish")])).ops
-        link = {("Ann", 2, 5): {"hyperlink": "https://x"}}
-        self.assertIn("link", self._run(FakeBackend([list(r) for r in grid], link), ops)[1][0][1])
-
-        strict = {("Ann", 2, 5): {"dataValidation": {"strict": True, "condition": {
-            "type": "ONE_OF_RANGE", "values": [{"userEnteredValue": "=Lists!$C$2:$C"}]}}}}
-        lists = {"Lists!$C$2:$C": [["English"], ["Spanish"]]}
-        # "English, Spanish" with no multi-value cell in the column yet: not provably accepted
-        _r, skipped, *_ = self._run(FakeBackend([list(r) for r in grid], strict, lists), ops)
-        self.assertIn("single value", skipped[0][1])
-        # the column already holds multi-value cells: multi-select is in use
-        grid2 = [H, row("a1", lang="English"), row("z", lang="English, Spanish")]
-        ops2 = self._plan(grid2, integrations(ww_rows=[ww("01.11.2026", "a1", "Ann", lang="Spanish")])).ops
-        _r, skipped, _w, written, _f = self._run(FakeBackend([list(r) for r in grid2], strict, lists), ops2)
-        self.assertEqual((skipped, len(written)), ([], 1))
-        # a value outside the list is rejected
-        lists_en = {"Lists!$C$2:$C": [["English"]]}
-        _r, skipped, *_ = self._run(FakeBackend([list(r) for r in grid2], strict, lists_en), ops2)
-        self.assertIn("rejects", skipped[0][1])
+        loose = {("Ann", 2, 5): {"dataValidation": dict(self.STRICT_LANG, strict=False)}}
+        backend = FakeBackend([list(r) for r in grid], loose, {"Lists!$C$2:$C": [["English"]]})
+        _r, skipped, warnings, written, _f = self._run(backend, ops)
+        self.assertEqual((skipped, self.held, len(written)), ([], [], 1))
+        self.assertIn("outside dropdown", warnings[0][1])
 
     def test_failed_batch_is_reported_and_nothing_claimed(self):
         grid = [H, row("a1")]

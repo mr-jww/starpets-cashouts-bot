@@ -34,7 +34,7 @@ import os
 import random
 import sys
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -231,8 +231,13 @@ def _allowed_values(backend, dv, cache):
     return None
 
 
-def cell_problem(backend, meta, new_value, multi_ok, cache) -> tuple[str | None, str | None]:
-    """(blocking problem, warning) for writing new_value into a cell."""
+def cell_problem(backend, meta, new_value, cache) -> tuple[str | None, str | None]:
+    """(blocking problem, warning) for writing new_value into a cell.
+
+    The Sheets API (DataValidationRule: condition, inputMessage, strict, showCustomUi)
+    does not say whether a dropdown allows multiple selections, so a multi-value
+    write into a strict dropdown cannot be proven acceptable and is refused.
+    """
     if not meta:
         return None, None
     if meta.get("hyperlink") or any(r.get("format", {}).get("link") for r in meta.get("textFormatRuns", [])):
@@ -246,10 +251,10 @@ def cell_problem(backend, meta, new_value, multi_ok, cache) -> tuple[str | None,
         return ("strict validation of unsupported type", None) if dv.get("strict") else (None, None)
     bad = [t for t in tokens if t.casefold() not in allowed]
     if dv.get("strict"):
-        if len(tokens) > 1 and not multi_ok:
-            return "strict dropdown with single value", None
         if bad:
             return f"strict dropdown rejects {bad}", None
+        if len(tokens) > 1:
+            return "multiple values in a strict dropdown (multi-select is not visible via the API)", None
         return None, None
     return None, (f"outside dropdown: {bad}" if bad else None)
 
@@ -257,7 +262,11 @@ def cell_problem(backend, meta, new_value, multi_ok, cache) -> tuple[str | None,
 def precheck(backend, ops):
     """Re-read target rows (FORMULA render) and cell properties right before writing.
 
-    Returns (ready, skipped, warnings) where skipped/warnings are [(op, text)].
+    Returns (ready, skipped, warnings, held). skipped/warnings are [(op, text)].
+    A Language/Platform/Content cell that cannot be written safely does not block
+    the row: it is dropped from the op and listed in held as (op, column, value, text).
+    Ops in ready are trimmed copies. Held values stay unwritten, so the next run
+    plans them again.
     Re-reading narrows, but cannot fully close, the window for concurrent edits.
     """
     by_sheet: dict[str, list] = {}
@@ -271,14 +280,12 @@ def precheck(backend, ops):
     meta = backend.cell_meta("spbbb", meta_ranges) if titles else {}
     cache: dict = {}
 
-    ready, skipped, warnings = [], [], []
+    ready, skipped, warnings, held = [], [], [], []
     for sheet, values in zip(titles, values_all):
         current = P.parse_personal_sheet(sheet, values, grid[sheet])
         by_row = {r.row: r for r in current.rows}
         present = {P.name_key(r.channel) for r in current.rows}
         used = {n for n, raw in enumerate(values[1:], start=2) if any(str(c).strip() for c in raw[:10])}
-        multi_ok = {col: any("," in r.get(col) for r in current.rows) for col in P.INFO_COLUMNS + ("Comment",)}
-        multi_ok["Channel"] = False
         for op in by_sheet[sheet]:
             why = None
             if op.kind == "add":
@@ -299,17 +306,32 @@ def precheck(backend, ops):
                             why = f"{col} contains a formula"
                         elif cur != old:
                             why = f"{col} changed meanwhile"
-            if not why:
-                for col, (_old, new) in op.cells.items():
-                    prob, warn = cell_problem(backend, meta.get((sheet, op.row, P.COLUMN_INDEX[col])),
-                                              new, multi_ok[col], cache)
-                    if prob:
-                        why = f"{col}: {prob}"
-                        break
-                    if warn:
-                        warnings.append((op, f"{col}: {warn}"))
-            (skipped if why else ready).append((op, why) if why else op)
-    return ready, skipped, warnings
+            if why:
+                skipped.append((op, why))
+                continue
+            keep, op_held, op_warn = {}, [], []
+            for col, (old, new) in op.cells.items():
+                if op.kind == "add" and new == "":
+                    keep[col] = (old, new)
+                    continue
+                prob, warn = cell_problem(backend, meta.get((sheet, op.row, P.COLUMN_INDEX[col])), new, cache)
+                if prob and col in P.INFO_COLUMNS:
+                    op_held.append((col, new, prob))
+                    continue
+                if prob:
+                    why = f"{col}: {prob}"
+                    break
+                keep[col] = (old, new)
+                if warn:
+                    op_warn.append(f"{col}: {warn}")
+            if why:
+                skipped.append((op, why))
+                continue
+            held += [(op, col, new, prob) for col, new, prob in op_held]
+            warnings += [(op, w) for w in op_warn]
+            if any(new != "" for _old, new in keep.values()):
+                ready.append(replace(op, cells=keep) if op_held else op)
+    return ready, skipped, warnings, held
 
 
 def write_ops(backend, ops, journal):
@@ -657,11 +679,13 @@ def main(argv=None):
     checked = None
     if not args.snapshot:
         real_ops = [op for op in plan.ops if op.sheet not in args.assume_sheets]
-        ready, skipped, warnings = precheck(backend, real_ops)
+        ready, skipped, warnings, held = precheck(backend, real_ops)
         checked = {"ready": len(ready),
                    "skipped": [{"sheet": o.sheet, "row": o.row, "blogger": o.channel, "why": w} for o, w in skipped],
                    "warnings": [{"sheet": o.sheet, "row": o.row, "blogger": o.channel, "why": w}
-                                for o, w in warnings]}
+                                for o, w in warnings],
+                   "held_fields": [{"sheet": o.sheet, "row": o.row, "blogger": o.channel, "column": c,
+                                    "value": v, "why": w} for o, c, v, w in held]}
         real_sheets = {t: s for t, s in sheets.items() if t not in args.assume_sheets}
         plan.report["sheet_settings"] = inspect_settings(backend, sorted(real_sheets))
         plan.report["all_sheet_check"] = check_all_sheet(backend, real_sheets)
@@ -678,7 +702,9 @@ def main(argv=None):
     print_summary(plan.ops, counts, len(plan.deferred), plan.report)
     if checked:
         print(f"\nPre-write check: {checked['ready']} ready, {len(checked['skipped'])} would be skipped, "
-              f"{len(checked['warnings'])} warnings")
+              f"{len(checked['held_fields'])} fields held back, {len(checked['warnings'])} warnings")
+        for col, n in sorted(Counter(h["column"] for h in checked["held_fields"]).items()):
+            print(f"  held {col}: {n}")
     print(f"Report: {report_path}")
 
     if not args.apply:
@@ -687,8 +713,11 @@ def main(argv=None):
 
     for op, why in skipped:
         print(f"  skipped {op.sheet}!{op.row} {op.channel}: {why}")
+    for op, col, value, why in held:
+        print(f"  held {op.sheet}!{op.row} {op.channel} {col}={value!r}: {why}")
     written, failed = write_ops(backend, ready, os.path.join(state_dir, "journal.jsonl"))
-    print(f"Written: {len(written)} row operations, skipped: {len(skipped)}, failed: {len(failed)}")
+    print(f"Written: {len(written)} row operations, skipped: {len(skipped)}, "
+          f"fields held back: {len(held)}, failed: {len(failed)}")
 
     # Re-read SPBBB for the pause bookkeeping, then save the state.
     fresh, *_ = load_sources(backend, [], config.get("value_synonyms"))
