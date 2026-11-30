@@ -879,8 +879,9 @@ def new_sheet_requests(template: dict, title: str, new_sheet_id: int) -> list[di
     template: {"sheetId", "rowCount", "columnCount", "frozenRowCount",
                "frozenColumnCount", "columnWidths": [px, ...], "tabColor"?,
                "protectedRanges": [...]}
-    Only the header row is copied with values; rows 2.. get formats, data
-    validation and conditional formatting but no values. Protected ranges of
+    Only the header row is copied with values; rows 2.. get formats (without
+    hyperlinks), data validation (dropdowns, copied explicitly) and conditional
+    formatting, but no values, formulas or links. Protected ranges of
     the template are recreated on the new sheet with the same settings.
     """
     t_id, rows, cols = template["sheetId"], template["rowCount"], template["columnCount"]
@@ -901,6 +902,12 @@ def new_sheet_requests(template: dict, title: str, new_sheet_id: int) -> list[di
                        "pasteType": "PASTE_NORMAL"}},
         {"copyPaste": {"source": rng(t_id, 1, rows), "destination": rng(new_sheet_id, 1, rows),
                        "pasteType": "PASTE_FORMAT"}},
+        # PASTE_FORMAT also carries explicit hyperlinks (textFormat.link): clear only that field.
+        {"repeatCell": {"range": rng(new_sheet_id, 1, rows), "cell": {"userEnteredFormat": {"textFormat": {}}},
+                        "fields": "userEnteredFormat.textFormat.link"}},
+        # Dropdowns explicitly (strict flag, Lists ranges and all), not left to PASTE_FORMAT.
+        {"copyPaste": {"source": rng(t_id, 1, rows), "destination": rng(new_sheet_id, 1, rows),
+                       "pasteType": "PASTE_DATA_VALIDATION"}},
         {"copyPaste": {"source": rng(t_id, 0, rows), "destination": rng(new_sheet_id, 0, rows),
                        "pasteType": "PASTE_CONDITIONAL_FORMATTING"}},
     ]

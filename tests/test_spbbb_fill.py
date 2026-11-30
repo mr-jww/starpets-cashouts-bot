@@ -594,7 +594,11 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(len(normal), 1)
         self.assertEqual((normal[0]["source"]["startRowIndex"], normal[0]["source"]["endRowIndex"]), (0, 1))
         self.assertEqual({p["pasteType"] for p in pastes},
-                         {"PASTE_NORMAL", "PASTE_FORMAT", "PASTE_CONDITIONAL_FORMATTING"})
+                         {"PASTE_NORMAL", "PASTE_FORMAT", "PASTE_DATA_VALIDATION", "PASTE_CONDITIONAL_FORMATTING"})
+        dv = [p for p in pastes if p["pasteType"] == "PASTE_DATA_VALIDATION"][0]
+        self.assertEqual((dv["source"]["sheetId"], dv["destination"]["sheetId"]), (7, 123))
+        self.assertEqual((dv["destination"]["startRowIndex"], dv["destination"]["endRowIndex"]), (1, 2001))
+        self.assertEqual(dv["destination"]["endColumnIndex"], 10)
         widths = [r["updateDimensionProperties"]["properties"]["pixelSize"]
                   for r in reqs if "updateDimensionProperties" in r]
         self.assertEqual(widths, [150, 220])
@@ -783,6 +787,304 @@ class LiveFlowTest(unittest.TestCase):
         b = cls.__new__(cls)
         b.sh, b._meta = self.books, {}
         return b
+
+
+class MaxRowsAfterPrecheckTest(unittest.TestCase):
+    """--max-rows counts only ops that are writable after the pre-write check."""
+
+    LINKS = {("Ann", r, c): {"hyperlink": "https://x"} for r in (2, 3, 4) for c in (5, 6, 7)}
+
+    def _limit(self, grid, its, max_rows, meta=None):
+        sheets = {"Ann": P.parse_personal_sheet("Ann", grid, 50)}
+        p = P.build_plan(sheets, its, [], VOCAB)
+        backend = FakeBackend([list(r) for r in grid], meta or {})
+        return backend, T.limit_after_precheck(backend, p, sheets, max_rows, set())
+
+    def test_fully_held_ops_do_not_use_the_limit(self):
+        grid = [H] + [row(f"a{i}", lang="English") for i in range(1, 6)]
+        # a1..a3 are newest (planned first) but every info cell holds a link
+        its = integrations(ww_rows=[ww("10.11.2026", f"a{i}", "Ann") for i in (1, 2, 3)] +
+                                   [ww("01.11.2026", f"a{i}", "Ann") for i in (4, 5)])
+        old = P.finalize(P.build_plan({"Ann": P.parse_personal_sheet("Ann", grid, 50)}, its, [], VOCAB),
+                         {"Ann": P.parse_personal_sheet("Ann", grid, 50)}, 2)
+        self.assertEqual({o.key for o in old.ops}, {"a1", "a2"})      # what the limit used to take
+        backend, (p, ready, skipped, _w, held) = self._limit(grid, its, 2, self.LINKS)
+        self.assertEqual(sorted(o.key for o in ready), ["a4", "a5"])
+        self.assertEqual((skipped, p.deferred, p.report["not_writable"]), ([], [], 3))
+        self.assertEqual(len(held), 6)                                # Platform + Content of a1..a3 stay reported
+        self.assertEqual({o.channel for o, *_ in held}, {"a1", "a2", "a3"})
+        written, failed = T.write_ops(backend, ready, os.path.join(tempfile.mkdtemp(), "j.jsonl"))
+        self.assertEqual((len(written), failed), (2, []))
+        self.assertEqual([backend.grid[r][6:8] for r in (4, 5)], [["TikTok", "AM"], ["TikTok", "AM"]])
+
+    def test_limit_keeps_new_rows_contiguous_and_defers_the_rest(self):
+        grid = [H, row("a1", lang="English")]
+        its = integrations(ww_rows=[ww("01.11.2026", "a1", "Ann")] +
+                                   [ww(f"0{i}.11.2026", f"n{i}", "Ann") for i in (2, 3, 4)])
+        meta = {("Ann", 2, c): {"hyperlink": "https://x"} for c in (5, 6, 7)}
+        _b, (p, ready, _s, _w, _h) = self._limit(grid, its, 2, meta)
+        self.assertEqual(sorted(o.row for o in ready), [3, 4])
+        self.assertEqual(sorted(o.key for o in ready), ["n3", "n4"])   # newest first
+        self.assertEqual([o.key for o in p.deferred], ["n2"])
+        self.assertEqual(p.report["not_writable"], 1)
+
+    def test_no_limit_writes_every_writable_op(self):
+        grid = [H] + [row(f"a{i}", lang="English") for i in range(1, 6)]
+        its = integrations(ww_rows=[ww("01.11.2026", f"a{i}", "Ann") for i in range(1, 6)])
+        _b, (p, ready, *_rest) = self._limit(grid, its, None, self.LINKS)
+        self.assertEqual((sorted(o.key for o in ready), p.deferred), (["a4", "a5"], []))
+
+
+class FakeAPIError(Exception):
+    """Shaped like gspread.exceptions.APIError: .response.status_code / headers."""
+
+    def __init__(self, code, retry_after=None):
+        super().__init__(f"APIError [{code}]")
+        self.response = type("R", (), {"status_code": code,
+                                       "headers": {"Retry-After": retry_after} if retry_after else {}})()
+
+
+class FlakyBackend(FakeBackend):
+    """write_errors / read_errors: errors raised by successive calls (None = succeed).
+    land: write the data before raising (the request reached Google)."""
+
+    def __init__(self, grid, write_errors=(), read_errors=(), land=False, tamper=None):
+        super().__init__(grid)
+        self.write_errors, self.read_errors = list(write_errors), list(read_errors)
+        self.land, self.tamper = land, tamper
+        self.write_calls = self.read_calls = 0
+
+    def write(self, book, data):
+        self.write_calls += 1
+        err = self.write_errors.pop(0) if self.write_errors else None
+        if err is None or self.land:
+            super().write(book, data)
+        if self.tamper:
+            self.tamper(self.grid)
+        if err:
+            raise err
+
+    def batch(self, book, ranges, render="FORMATTED_VALUE"):
+        self.read_calls += 1
+        err = self.read_errors.pop(0) if self.read_errors else None
+        if err:
+            raise err
+        return super().batch(book, ranges, render)
+
+
+class TransientErrorTest(unittest.TestCase):
+    def setUp(self):
+        self.sleeps = []
+        self._sleep, T._sleep = T._sleep, self.sleeps.append
+        self.journal = os.path.join(tempfile.mkdtemp(), "journal.jsonl")
+        self.grid = [H, row("a1")]
+        self.ops = plan([P.parse_personal_sheet("Ann", self.grid, 50)],
+                        integrations(ww_rows=[ww("01.11.2026", "a1", "Ann", plat="YouTube"),
+                                              ww("01.11.2026", "new1", "Ann")])).ops
+
+    def tearDown(self):
+        T._sleep = self._sleep
+
+    def _journal(self):
+        with open(self.journal, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def _backend(self, **kw):
+        return FlakyBackend([list(r) for r in self.grid], **kw)
+
+    def test_classification(self):
+        for code in (429, 500, 503):
+            self.assertTrue(T.is_transient(FakeAPIError(code)))
+        for code in (400, 403, 404):
+            self.assertFalse(T.is_transient(FakeAPIError(code)))
+        self.assertTrue(T.is_transient(ConnectionResetError()))
+        self.assertFalse(T.is_transient(ValueError()))
+
+    def test_backoff_grows_and_is_bounded(self):
+        delays = [T.backoff_delay(a) for a in range(10)]
+        self.assertTrue(all(b >= a for a, b in zip(delays, delays[1:5])))
+        self.assertTrue(all(d <= T.RETRY_CAP for d in delays))
+        self.assertGreaterEqual(T.backoff_delay(0), T.RETRY_BASE)
+        self.assertEqual(T.backoff_delay(0, FakeAPIError(429, retry_after="30")), 30)
+        self.assertEqual(T.backoff_delay(0, FakeAPIError(429, retry_after="999")), T.RETRY_CAP)
+
+    def test_read_retries_are_bounded(self):
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise FakeAPIError(429)
+            return "ok"
+        self.assertEqual(T.with_retry(flaky, "read"), "ok")
+        self.assertEqual(len(self.sleeps), 2)
+        calls.clear()
+        with self.assertRaises(FakeAPIError):
+            T.with_retry(lambda: (calls.append(1), (_ for _ in ()).throw(FakeAPIError(503)))[1], "read")
+        self.assertEqual(len(calls), T.RETRY_ATTEMPTS)
+        with self.assertRaises(FakeAPIError):          # permanent errors are not repeated
+            T.with_retry(lambda: (_ for _ in ()).throw(FakeAPIError(400)), "read")
+
+    def test_429_on_read_back_after_successful_write_is_retried_and_journalled(self):
+        # The incident: the write succeeded, the control read got 429, rows were not journalled.
+        sp = {"Ann": {"values": [list(r) for r in self.grid], "rows": 50, "id": 3}}
+        book = FakeSpreadsheet(sp)
+        real_get, fails = book.values_batch_get, [FakeAPIError(429), FakeAPIError(429)]
+        written_once = []
+
+        def get(ranges, params=None):
+            if written_once and fails:
+                raise fails.pop(0)
+            return real_get(ranges, params)
+        real_update = book.values_batch_update
+
+        def update(body):
+            written_once.append(1)
+            return real_update(body)
+        book.values_batch_get, book.values_batch_update = get, update
+        backend = T.GoogleBackend.__new__(T.GoogleBackend)
+        backend.sh, backend._meta = {"spbbb": book}, {}
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((len(written), failed, len(written_once)), (2, [], 1))
+        self.assertEqual([e["status"] for e in self._journal()], ["written", "written"])
+        self.assertEqual(len(self.sleeps), 2)
+
+    def test_rejected_write_is_checked_then_repeated(self):
+        backend = self._backend(write_errors=[FakeAPIError(429), FakeAPIError(503)])
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((len(written), failed, backend.write_calls), (2, [], 3))
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertGreater(self.sleeps[1], self.sleeps[0] * 1.5)       # exponential
+        self.assertEqual(backend.grid[2][0], "new1")
+
+    def test_write_that_landed_despite_error_is_not_repeated(self):
+        backend = self._backend(write_errors=[FakeAPIError(503)], land=True)
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((len(written), failed, backend.write_calls, self.sleeps), (2, [], 1, []))
+        self.assertEqual([e["status"] for e in self._journal()], ["written", "written"])
+
+    def test_uncertain_state_stops_without_repeating(self):
+        def someone_edits(grid):
+            grid[1][6] = "Instagram"           # target cell changed by a person meanwhile
+        extra = [replace_sheet(op, "Bob") for op in self.ops if op.kind == "update"]
+        backend = self._backend(write_errors=[FakeAPIError(503)], tamper=someone_edits)
+        written, failed = T.write_ops(backend, self.ops + extra, self.journal)
+        self.assertEqual((backend.write_calls, self.sleeps), (1, []))
+        statuses = {(e["sheet"], e["blogger"]): e["status"] for e in self._journal()}
+        self.assertEqual(statuses[("Ann", "a1")], "read-back mismatch")
+        self.assertEqual(statuses[("Bob", "a1")], "not attempted")
+        self.assertEqual(len(written) + len(failed), 3)
+        self.assertNotIn(("Bob", "a1"), {(o.sheet, o.channel) for o in written})
+
+    def test_persistent_rejection_gives_up_after_bounded_attempts(self):
+        backend = self._backend(write_errors=[FakeAPIError(429)] * 10)
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((written, len(failed), backend.write_calls), ([], 2, T.RETRY_ATTEMPTS))
+        self.assertEqual(len(self.sleeps), T.RETRY_ATTEMPTS - 1)
+        self.assertEqual({e["status"] for e in self._journal()}, {"failed"})
+        self.assertEqual(backend.grid, [H, row("a1")])
+
+    def test_unreadable_target_after_error_is_not_repeated(self):
+        backend = self._backend(write_errors=[FakeAPIError(503)], read_errors=[FakeAPIError(503)] * 2)
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((written, len(failed), backend.write_calls), ([], 2, 1))
+        self.assertEqual({e["status"] for e in self._journal()}, {"unverified"})
+
+    def test_permanent_error_is_not_retried(self):
+        backend = self._backend(write_errors=[FakeAPIError(400)])
+        written, failed = T.write_ops(backend, self.ops, self.journal)
+        self.assertEqual((written, len(failed), backend.write_calls, backend.read_calls), ([], 2, 1, 0))
+
+    def test_lists_write_error_is_checked_not_repeated(self):
+        lists = [["Platforms"], ["TikTok"]]
+
+        class ListsBackend:
+            def __init__(self, land):
+                self.land, self.calls = land, 0
+
+            def write(self, book, data):
+                self.calls += 1
+                if self.land:
+                    lists.append([data[0]["values"][0][0]])
+                raise FakeAPIError(503)
+
+            def batch(self, book, ranges, render=None):
+                return [[lists[2]] if len(lists) > 2 else []]
+        for land, rc in ((True, 0), (False, 1)):
+            del lists[2:]
+            b = ListsBackend(land)
+            self.assertEqual(T.write_lists(b, [("A", 3, "X")]), rc)
+            self.assertEqual(b.calls, 1)
+
+
+def replace_sheet(op, sheet):
+    from dataclasses import replace
+    return replace(op, sheet=sheet)
+
+
+class NewSheetDropdownTest(unittest.TestCase):
+    DV = {"strict": True, "condition": {"type": "ONE_OF_RANGE", "values": [{"userEnteredValue": "=Lists!$C$2:$C"}]}}
+    ROWS = 2001
+
+    class GridBackend:
+        """metadata() for '<title>'!1:N: cells given as {title: {(row, col): cell}}."""
+
+        def __init__(self, by_title):
+            self.by_title = by_title
+            self.ranges = []
+
+        def metadata(self, book, ranges, fields):
+            self.ranges += ranges
+            title = ranges[0].rsplit("!", 1)[0].strip("'")
+            cells = self.by_title.get(title, {})
+            n = max((r for r, _c in cells), default=0)
+            rows = [{"values": [cells.get((r, c), {}) for c in range(12)]} for r in range(1, n + 1)]
+            return {"sheets": [{"properties": {"title": title}, "data": [{"rowData": rows}]}]}
+
+    def _template(self):
+        cells = {(r, c): {"dataValidation": self.DV} for r in range(2, self.ROWS + 1) for c in (5, 6)}
+        cells[(2, 0)] = {"userEnteredValue": {"stringValue": "maxblogger"}, "hyperlink": "https://t.me/x"}
+        cells[(3, 2)] = {"userEnteredValue": {"stringValue": "TXYZ"}}          # payment details
+        cells[(4, 8)] = {"userEnteredFormat": {"textFormat": {"link": {"uri": "https://x"}}}}
+        cells[(1, 0)] = {"userEnteredValue": {"stringValue": "Channel"}}
+        return cells
+
+    def _clean_copy(self):
+        return {k: {"dataValidation": c["dataValidation"]} if "dataValidation" in c else
+                ({"userEnteredValue": c["userEnteredValue"]} if k[0] == 1 else {})
+                for k, c in self._template().items()}
+
+    def test_clean_copy_passes_and_whole_grid_is_read(self):
+        b = self.GridBackend({"Max": self._template(), "Eithan": self._clean_copy()})
+        self.assertEqual(T.verify_new_sheets(b, "Max", ["Eithan"], self.ROWS), [])
+        self.assertEqual(b.ranges, ["'Max'!1:2001", "'Eithan'!1:2001"])
+
+    def test_difference_in_any_row_is_found(self):
+        lost = self._clean_copy()
+        lost[(1500, 6)] = {}                                          # not row 1, 2 or the last one
+        loose = self._clean_copy()
+        loose[(777, 5)] = {"dataValidation": dict(self.DV, strict=False)}
+        b = self.GridBackend({"Max": self._template(), "Kitti": lost, "Entiti": loose})
+        self.assertEqual(T.verify_new_sheets(b, "Max", ["Kitti", "Entiti"], self.ROWS), [
+            "Kitti: dropdown differs from the template in 1 cells (e.g. G1500)",
+            "Entiti: dropdown differs from the template in 1 cells (e.g. F777)"])
+
+    def test_copied_links_values_and_payment_details_are_found(self):
+        b = self.GridBackend({"Max": self._template(), "Luvcukes": self._template()})
+        self.assertEqual(sorted(T.verify_new_sheets(b, "Max", ["Luvcukes"], self.ROWS)), [
+            "Luvcukes: hyperlink copied in 2 cells (e.g. A2, I4)",
+            "Luvcukes: value or formula copied in 2 cells (e.g. A2, C3)"])
+
+    def test_new_sheet_requests_clear_explicit_links_after_format_paste(self):
+        reqs = P.new_sheet_requests(SetupTest.TEMPLATE, "Catfood", 55)
+        kinds = [r["copyPaste"]["pasteType"] if "copyPaste" in r else next(iter(r)) for r in reqs]
+        self.assertLess(kinds.index("PASTE_FORMAT"), kinds.index("repeatCell"))
+        rc = reqs[kinds.index("repeatCell")]["repeatCell"]
+        self.assertEqual(rc["fields"], "userEnteredFormat.textFormat.link")   # nothing else is reset
+        self.assertEqual((rc["range"]["sheetId"], rc["range"]["startRowIndex"], rc["range"]["endRowIndex"]),
+                         (55, 1, 2001))
+        normal = [r["copyPaste"] for r in reqs if r.get("copyPaste", {}).get("pasteType") == "PASTE_NORMAL"]
+        self.assertEqual([(p["source"]["startRowIndex"], p["source"]["endRowIndex"]) for p in normal], [(0, 1)])
 
 
 class ChecksTest(unittest.TestCase):
